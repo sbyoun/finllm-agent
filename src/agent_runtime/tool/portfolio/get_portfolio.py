@@ -51,7 +51,7 @@ def _fetch_portfolio_rows(*, user_id: str) -> list[dict[str, Any]]:
 
     params = urlencode(
         {
-            "select": "ticker,name,weight,position_order",
+            "select": "ticker,name,weight,quantity,avg_price,position_order",
             "user_id": f"eq.{user_id}",
             "order": "position_order.asc",
         }

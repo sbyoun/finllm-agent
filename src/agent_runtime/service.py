@@ -26,7 +26,7 @@ from agent_runtime.llm import RuntimeLlmConfig, create_default_llm_client, creat
 from agent_runtime.llm.metering import MeteredLLMClient, build_usage_row, record_usage
 from agent_runtime.prompt import DEFAULT_SKILL_FILES, DEFAULT_SKILL_FILES_COMPACT, build_system_prompt
 from agent_runtime.tool.news import SearchNewsObservation, make_search_news_tool
-from agent_runtime.tool.portfolio import make_get_portfolio_tool
+from agent_runtime.tool.portfolio import make_get_portfolio_tool, make_save_portfolio_tool
 from agent_runtime.tool.research import make_search_research_tool
 from agent_runtime.tool.sql import RunSQLAction, RunSQLObservation, make_run_sql_tool
 from agent_runtime.tool.sql.oracle import OracleSQLRunner
@@ -329,11 +329,13 @@ def serialize_event(event: object) -> dict[str, Any]:
 
 
 def _build_tools(*, repo_root: Path):
+    sql_runner = OracleSQLRunner()
     return [
         make_get_portfolio_tool(),
+        make_save_portfolio_tool(sql_runner),
         make_search_news_tool(),
         make_search_research_tool(),
-        make_run_sql_tool(OracleSQLRunner()),
+        make_run_sql_tool(sql_runner),
         make_register_job_tool(),
         make_run_backtest_tool(),
         make_create_forward_test_tool(),
