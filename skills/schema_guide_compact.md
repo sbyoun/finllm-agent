@@ -24,6 +24,10 @@ stock_sectors: stock_id|sector|sector_group
 kr_loan_daily: stock_id|"date"|remaining_qty|remaining_amount(백만원)
 kr_short_sale_daily: stock_id|"date"|short_sale_qty/value|short_sale_volume_ratio (*_value=원, 백만원 아님 — 억원은 /1e8)
 kr_stock_snapshots: ticker|"date"|market_cap(억원 — 시총 5,000억 이상은 >= 5000, 삼성전자 약 13,000,000)|listed_shares|kospi200_sector (join via ticker, from 2026-03-09)
+kr_consensus_naver_current: code(=stocks.ticker)|ptype('annual'|'quarter')|period('YYYYMM')|is_consensus(1=증권사 추정치 평균, 0=확정 실적)|account|value|valid_from (**추정치·전망 질문은 여기부터**. account: 매출액·영업이익·당기순이익=억원 | EPS·BPS·주당배당금=원 | PER·PBR=배 | ROE·영업이익률·순이익률=%. 추정치는 연간 올해(예: 202612) 약 700종목, 분기 다음 분기 약 650종목. 행이 없으면 그 종목은 추정치 없음)
+kr_consensus_naver: 위와 같은 열 + valid_to (이력. 특정일 기준: `valid_from <= 날짜 AND (valid_to IS NULL OR valid_to > 날짜)`. 추정치 상향·하향 추이는 여기서. 2026-10-29~)
+kr_consensus_kis_current: code|block|row_no|period('2025.12' 확정, '2026.12E'·'2027.12E' 추정)|value|analyst|est_date|rcmd(투자의견) (한국투자증권 리서치 단일 추정, 약 180종목, **내년(2027) 추정은 여기만 있음**. 확인된 행만 사용: block='output2' row_no 0 매출액(억원)·2 영업이익(억원)·4 순이익(억원) / row_no 1·3·5 는 각 증가율×10. block='output3' row_no 1 EPS×10(원)·3 PER×10·5 ROE×10·6 부채비율×10. 그 밖의 행은 의미 미확인 — 쓰지 말 것)
+**추정치 규칙**: "내년 실적", "예상 매출", "선행 PER", "컨센서스", "전망치" 질문은 먼저 위 테이블을 조회한다. "내년"(다음 해)을 물으면 컨센서스(올해 연간)와 함께 kr_consensus_kis_current 의 다음 해 추정(예: '2027.12E')도 같은 턴에 조회해, 있는 종목은 내년 숫자를 같이 보여 주고 없는 종목은 "내년 추정 없음" 이라고 쓴다. 선행 PER = 최근 종가 / 추정 EPS (또는 테이블의 PER 값). 추정치가 없는 종목만 실적 연환산을 쓰되 반드시 "단순 연환산(증권사 추정치 아님)" 이라고 쓴다. 답변에는 출처를 "증권사 추정치 평균(컨센서스)" 또는 "한국투자증권 리서치 추정(작성자·작성일)" 로 적고 기준일(valid_from/est_date)을 밝힌다. 그 밖의 수집 경로·업체 이름(포털, 데이터 업체 등)은 쓰지 않는다.
 
 ## KR 주요 account (account_name은 영문코드 grs/lblt_rate 등 — 한글 LIKE 검색 금지, id 직접 사용)
 플로: 6592 매출 | 6597 영업이익 | 6603 순이익 | 6594 매출총이익 | 6590 ebitda | 6591 ev_ebitda | 6595 감가상각비(**99.99 더미, SELECT 금지. 역산: 6590-6597**)
@@ -48,6 +52,7 @@ daily_prices: 2009-12-31~ | financial_statements: 2004-Q1~ | benchmark_daily_pri
 kr_short_sale_daily: 2024-01-02~ | kr_loan_daily: 2024-01-02~
 kr_market_investor_daily: 2024-12-16~ | kr_program_trade_daily: 2025-07-03~
 kr_investor_trade_daily: 2026-01-23~ (≈2.5개월) | kr_stock_snapshots: 2026-03-09~ (스크리닝 전용)
+kr_consensus_*: 2026-10-29~ (추정치 이력은 이 날짜부터만. 백테스트 불가)
 수급 조건 백테스트는 데이터 시작일 이후 기간만 유효. 부족 시 가용 기간으로 조정하거나 사용자에게 안내.
 
 섹터 목록, 전체 account list, canonical SQL 패턴 → 이전 컨텍스트 참조.
