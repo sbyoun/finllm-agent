@@ -44,6 +44,8 @@ class LLMResponse:
     message: Message
     id: str = field(default_factory=lambda: str(uuid4()))
     usage: LLMUsage | None = None
+    # 모델이 답을 끝낸 이유(STOP, MAX_TOKENS, MALFORMED_FUNCTION_CALL …). 빈 답의 원인을 남기려고 둔다.
+    finish_reason: str = ""
 
 
 class LLMClient(Protocol):
