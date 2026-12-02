@@ -30,6 +30,7 @@ DB 질문이면 이 문서를 기준으로 SQL을 작성한다.
 | kr_market_program_daily | 2025-06-30 | ⚠️ ~9개월 |
 | kr_investor_trade_daily | 2026-01-23 | ❌ ~2개월 |
 | kr_stock_snapshots | 2026-03-09 | ❌ 스크리닝 전용 |
+| kr_consensus_naver / kr_consensus_kis | 2026-10-29 | ❌ 추정치 이력은 이 날짜부터 |
 
 백테스트 시 사용 테이블의 시작일 확인 필수. 기간 부족 시 사용자에게 안내.
 
@@ -94,6 +95,42 @@ cols: "date" | ticker | name | market | market_cap(**억원**, 백만원 아님)
 join: ticker → stocks.ticker. KOSPI200 편입 = kospi200_sector <> '0'. 데이터 시작: 2026-03-09.
 market_cap 예: 삼성전자 약 13,000,000 = 1,300조 원. **시총 5,000억 원 이상 → `market_cap >= 5000`, 1조 원 이상 → `>= 10000`.** (2026-11-10 단위를 백만원으로 착각해 `>= 500000`(=50조)으로 걸러 저평가 스크리닝이 0행이 됨)
 `group_code`: ST(주식) | EF(ETF, 1088) | EN(ETN) | RT(리츠) 등. ETF만 필요하면 `stocks.instrument_type='etf'` 쪽이 더 간단.
+
+### kr_consensus_naver_current / kr_consensus_naver (증권사 추정치 평균 = 컨센서스)
+- 열: code(=stocks.ticker) | ptype('annual'|'quarter') | period('YYYYMM') | is_consensus(1=추정치 평균, 0=확정 실적) | account | value | valid_from (+ 이력 테이블은 valid_to)
+- account 와 단위: 매출액·영업이익·당기순이익(억원) | EPS·BPS·주당배당금(원) | PER·PBR(배) | ROE·영업이익률·순이익률(%)
+- 범위: 추정치는 연간 올해(예: period='202612') 약 700종목, 분기는 다음 분기 약 650종목. 내년 추정은 없음(→ kr_consensus_kis_current). 행이 없으면 추정치 없는 종목.
+- `_current` 는 지금 유효한 값만. 이력 테이블로 특정일 기준 조회: `valid_from <= DATE '2026-11-15' AND (valid_to IS NULL OR valid_to > DATE '2026-11-15')`. 추정치 상향·하향 추이는 이력에서. 수집 시작 2026-10-29.
+```sql
+-- 종목들의 올해 추정 실적과 선행 PER
+SELECT s.name, c.account, c.value, c.valid_from
+FROM kr_consensus_naver_current c JOIN stocks s ON s.ticker = c.code AND s.country = 'KR'
+WHERE c.code IN ('095610','319660') AND c.ptype = 'annual' AND c.is_consensus = 1
+  AND c.account IN ('매출액','영업이익','당기순이익','EPS','PER')
+ORDER BY s.name, c.account
+```
+
+### kr_consensus_kis_current (한국투자증권 리서치 단일 추정, 약 180종목)
+- 열: code | block | row_no | period('2025.12' 확정, '2026.12E'·'2027.12E' 추정) | value | analyst | est_date(YYYYMMDD) | rcmd(투자의견)
+- **내년(2027) 추정은 여기만 있다.** 한 증권사의 추정이므로 "컨센서스" 라고 부르지 않는다.
+- 확인된 행만 사용: block='output2' → row_no 0 매출액(억원), 2 영업이익(억원), 4 순이익(억원), 1·3·5 는 각 증가율×10(%). block='output3' → row_no 1 EPS×10(원), 3 PER×10(배), 5 ROE×10(%), 6 부채비율×10(%). 그 밖의 행은 의미 미확인 — 쓰지 말 것.
+```sql
+SELECT s.name, k.period, MAX(CASE WHEN k.block='output2' AND k.row_no=0 THEN k.value END) AS revenue_억원,
+       MAX(CASE WHEN k.block='output2' AND k.row_no=2 THEN k.value END) AS op_income_억원,
+       MAX(CASE WHEN k.block='output2' AND k.row_no=4 THEN k.value END) AS net_income_억원,
+       MAX(CASE WHEN k.block='output3' AND k.row_no=1 THEN k.value END) / 10 AS eps_원,
+       MAX(k.analyst) AS analyst, MAX(k.est_date) AS est_date, MAX(k.rcmd) AS rcmd
+FROM kr_consensus_kis_current k JOIN stocks s ON s.ticker = k.code AND s.country = 'KR'
+WHERE k.code = '005930' AND k.period IN ('2026.12E','2027.12E')
+GROUP BY s.name, k.period ORDER BY k.period
+```
+
+### 추정치 질문 규칙
+- "내년 실적", "예상 매출·영업이익", "선행 PER", "컨센서스", "전망치" → 먼저 위 두 테이블을 조회한다.
+- "내년"(다음 해)을 물으면 컨센서스(올해 연간)와 함께 kr_consensus_kis_current 의 다음 해 추정(예: '2027.12E')도 같은 턴에 조회한다. 있는 종목은 내년 숫자를 같이 보여 주고, 없는 종목은 "내년 추정 없음" 이라고 쓴다.
+- 선행 PER = 최근 종가 / 추정 EPS (또는 테이블의 PER).
+- 추정치가 없는 종목만 실적 연환산을 쓰고, 그때는 반드시 "단순 연환산(증권사 추정치 아님)" 이라고 쓴다. 연환산 값을 "전망치", "선행 PER" 라고 부르지 않는다.
+- 답변에 출처를 "증권사 추정치 평균(컨센서스)" 또는 "한국투자증권 리서치 추정(작성자, 작성일)" 로 적고 기준일을 밝힌다. 그 밖의 수집 경로·업체 이름(포털, 데이터 업체 등)은 쓰지 않는다.
 
 ### us_stock_snapshots
 cols: symbol | name | exchange | instrument_type | security_type | group_code | …

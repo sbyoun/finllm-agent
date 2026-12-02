@@ -411,8 +411,18 @@ class Agent(AgentBase):
             )
         )
         if should_retry:
-            # Retry without tools to force a text answer (handles Gemini MALFORMED_FUNCTION_CALL)
-            llm_response = self.llm.completion(messages=messages, tools=None)
+            # Retry without tools to force a text answer (handles Gemini MALFORMED_FUNCTION_CALL).
+            # 같은 입력을 그대로 다시 보내면 또 빈 답이 오는 경우가 있었다(2026-12-02: 조회 결과 0행 뒤 빈 답 →
+            # "우측 데이터 패널에서 확인해 주세요" 대체 문구). 무엇을 써야 하는지 한 줄로 짚어 준다.
+            nudge = {
+                "role": "user",
+                "content": (
+                    "<context>\n지금까지의 도구 결과로 최종 답변을 한국어로 작성하세요. 도구는 더 호출하지 않습니다. "
+                    "조회 결과가 0행이었던 항목은 무엇이 없었는지(예: '이 종목은 증권사 추정치가 없습니다') 밝히고, "
+                    "확인된 정보만으로 답합니다.\n</context>"
+                ),
+            }
+            llm_response = self.llm.completion(messages=[*messages, nudge], tools=None)
             message = self._extract_text_tool_calls(llm_response.message)
             message.content = _strip_tool_markers(message.content or "")
 
