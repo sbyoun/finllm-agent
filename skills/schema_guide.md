@@ -110,9 +110,9 @@ WHERE c.code IN ('095610','319660') AND c.ptype = 'annual' AND c.is_consensus = 
 ORDER BY s.name, c.account
 ```
 
-### kr_consensus_kis_current (한국투자증권 리서치 단일 추정, 약 180종목)
+### kr_consensus_kis_current (단일 증권사 추정, 약 180종목)
 - 열: code | block | row_no | period('2025.12' 확정, '2026.12E'·'2027.12E' 추정) | value | analyst | est_date(YYYYMMDD) | rcmd(투자의견)
-- **내년(2027) 추정은 여기만 있다.** 한 증권사의 추정이므로 "컨센서스" 라고 부르지 않는다.
+- **내년(2027) 추정은 여기만 있다.** 한 증권사의 추정이므로 "컨센서스" 라고 부르지 않고 "단일 증권사 추정" 이라고 쓴다. 증권사 이름과 analyst 는 답변에 쓰지 않는다.
 - 확인된 행만 사용: block='output2' → row_no 0 매출액(억원), 2 영업이익(억원), 4 순이익(억원), 1·3·5 는 각 증가율×10(%). block='output3' → row_no 1 EPS×10(원), 3 PER×10(배), 5 ROE×10(%), 6 부채비율×10(%). 그 밖의 행은 의미 미확인 — 쓰지 말 것.
 ```sql
 SELECT s.name, k.period, MAX(CASE WHEN k.block='output2' AND k.row_no=0 THEN k.value END) AS revenue_억원,
@@ -130,7 +130,8 @@ GROUP BY s.name, k.period ORDER BY k.period
 - "내년"(다음 해)을 물으면 컨센서스(올해 연간)와 함께 kr_consensus_kis_current 의 다음 해 추정(예: '2027.12E')도 같은 턴에 조회한다. 있는 종목은 내년 숫자를 같이 보여 주고, 없는 종목은 "내년 추정 없음" 이라고 쓴다.
 - 선행 PER = 최근 종가 / 추정 EPS (또는 테이블의 PER).
 - 추정치가 없는 종목만 실적 연환산을 쓰고, 그때는 반드시 "단순 연환산(증권사 추정치 아님)" 이라고 쓴다. 연환산 값을 "전망치", "선행 PER" 라고 부르지 않는다.
-- 답변에 출처를 "증권사 추정치 평균(컨센서스)" 또는 "한국투자증권 리서치 추정(작성자, 작성일)" 로 적고 기준일을 밝힌다. 그 밖의 수집 경로·업체 이름(포털, 데이터 업체 등)은 쓰지 않는다.
+- **출처를 쓰지 않는다.** 답변에 "출처:" 줄, 증권사·포털·데이터 업체 이름, 애널리스트 이름(analyst 열)을 쓰지 않는다. 값의 성격만 "증권사 추정치 평균" 또는 "단일 증권사 추정" 으로 구분하고 기준일을 밝힌다.
+- **오래된 추정.** 단일 증권사 추정의 est_date 가 오늘보다 90일 넘게 지났으면 표와 본문에 "작성 후 N개월 지난 추정" 이라고 밝히고, 그 사이 실적 발표·주가 변화가 반영되지 않았다고 한 줄로 알린다. 가능하면 같은 종목의 올해 컨센서스(최신)와 나란히 보여 준다.
 
 ### us_stock_snapshots
 cols: symbol | name | exchange | instrument_type | security_type | group_code | …

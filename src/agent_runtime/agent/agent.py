@@ -422,9 +422,17 @@ class Agent(AgentBase):
                     "확인된 정보만으로 답합니다.\n</context>"
                 ),
             }
-            llm_response = self.llm.completion(messages=[*messages, nudge], tools=None)
-            message = self._extract_text_tool_calls(llm_response.message)
-            message.content = _strip_tool_markers(message.content or "")
+            first_reason = getattr(llm_response, "finish_reason", "") or "unknown"
+            for attempt in range(2):
+                llm_response = self.llm.completion(messages=[*messages, nudge], tools=None)
+                message = self._extract_text_tool_calls(llm_response.message)
+                message.content = _strip_tool_markers(message.content or "")
+                if (message.content or "").strip():
+                    break
+            # 빈 답이 몇 번 났는지 남긴다(service 가 실행 기록에 옮긴다)
+            empties = list(conversation.state.get_agent_state("empty_final_reasons", []) or [])
+            empties.append(first_reason if (message.content or "").strip() else f"{first_reason}+retries-empty")
+            conversation.state.set_agent_state("empty_final_reasons", empties)
 
         if message.tool_calls:
             thought = message.content

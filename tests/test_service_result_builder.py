@@ -95,7 +95,8 @@ class ServiceResultBuilderTest(unittest.TestCase):
         result = _build_result(conversation, elapsed_ms=1, loop_count=25, run_events=run_events)
 
         self.assertEqual(result.decision.mode, "tool-result")
-        self.assertEqual(result.decision.assistantMessage, "데이터 조회 결과를 정리했습니다. 우측 데이터 패널에서 확인해 주세요.")
+        self.assertIn("답변 글을 완성하지 못했습니다", result.decision.assistantMessage)
+        self.assertIn("fallback:empty-final-with-dataset", result.executionLog)
         self.assertIsNone(result.decision.clarificationQuestion)
         self.assertIsNotNone(result.dataset)
         self.assertEqual(result.dataset.rows[0]["ticker"], "011230")

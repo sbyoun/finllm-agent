@@ -221,6 +221,9 @@ def make_save_portfolio_tool(runner: SqlRunner) -> "SavePortfolioTool":
             return SavePortfolioObservation(content=[], success=False, message=f"저장에 실패했습니다: {exc}")
 
         saved = [{"ticker": r["ticker"], "name": r["name"], "quantity": r.get("quantity"), "avg_price": r.get("avg_price"), "weight": r.get("weight")} for r in final]
+        # 같은 대화에서 "이미 불러온 보유 종목" 요약이 저장 전 내용으로 남지 않게 맞춘다
+        if state is not None:
+            state.set_agent_state("portfolio_state", {"loaded": True, "row_count": len(saved), "tickers": [r["ticker"] for r in saved]})
         note = f" 확인하지 못한 종목 {len(unresolved)}개는 저장하지 않았습니다." if unresolved else ""
         return SavePortfolioObservation(
             content=[],

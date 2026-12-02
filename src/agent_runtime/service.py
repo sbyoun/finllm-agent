@@ -685,8 +685,13 @@ def _build_result(
         )
         execution_log.append("fallback:no-final-sql-hallucination-guard")
 
+    # 모델이 빈 답을 낸 횟수와 이유를 실행 기록에 남긴다(운영 DB 에서 빈도를 셀 수 있게)
+    for reason in conversation.state.get_agent_state("empty_final_reasons", []) or []:
+        execution_log.append(f"llm-empty-final:{reason}")
+
     if not final_message and dataset:
-        final_message = "데이터 조회 결과를 정리했습니다. 우측 데이터 패널에서 확인해 주세요."
+        final_message = "조회는 끝났지만 답변 글을 완성하지 못했습니다. 조회 결과는 데이터 표에서 볼 수 있고, 같은 질문을 한 번 더 보내 주시면 다시 정리해 드립니다."
+        execution_log.append("fallback:empty-final-with-dataset")
         if conversation.state.execution_status == ConversationExecutionStatus.ERROR:
             execution_log.append("fallback:partial-sql-result-after-error")
     elif not final_message:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import logging
 import time
 from dataclasses import dataclass
@@ -139,7 +140,10 @@ class GeminiClient:
 
         finish_reason = candidate.get("finishReason", "")
         if not content and not tool_calls:
-            logging.warning("Gemini empty response: finishReason=%s, candidate=%s", finish_reason, json.dumps(candidate, ensure_ascii=False)[:500])
+            # logging 설정에 따라 경고가 안 남는 환경이 있어 stderr 로도 남긴다(운영 journal 에서 원인을 볼 수 있게)
+            detail = f"Gemini empty response: finishReason={finish_reason} thoughts={int((data.get('usageMetadata') or {}).get('thoughtsTokenCount') or 0)} candidate={json.dumps(candidate, ensure_ascii=False)[:400]}"
+            logging.warning(detail)
+            print(detail, file=sys.stderr, flush=True)
 
         meta = data.get("usageMetadata") or {}
         usage = LLMUsage(
@@ -157,6 +161,7 @@ class GeminiClient:
                 tool_calls=tool_calls,
             ),
             usage=usage,
+            finish_reason=str(finish_reason or ""),
         )
 
     def _request_with_retry(self, request: Request) -> dict[str, Any]:
