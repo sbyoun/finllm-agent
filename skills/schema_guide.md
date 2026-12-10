@@ -61,8 +61,9 @@ cols: id | account_name | account_type | created_at
 주의: `name` 컬럼 없음, 반드시 `account_name` 사용.
 
 ### kr_investor_trade_daily
-cols: stock_id | "date" | foreign_net_qty/value | personal_net_qty/value | institution_net_qty/value | securities_net_value | investment_trust_net_value | private_equity_fund_net_value | close | volume | price_change_pct
+cols: stock_id | "date" | foreign_net_qty/value | personal_net_qty/value | institution_net_qty/value | etc_corp_net_qty/value | securities_net_value | investment_trust_net_value | private_equity_fund_net_value | close | volume | price_change_pct
 *_value 단위: 백만원. 수급은 반드시 이 테이블 조회.
+**기타법인(etc_corp_net_value)도 같이 조회한다.** 개인+외국인+기관+기타법인 합은 거의 0 이다. 기타법인 순매수가 개인·외국인·기관 중 하나와 비슷하거나 더 크면(예: 자사주 매입, 계열사·지주사 매수) 표에 기타법인 열을 넣고, 본문에서도 "누가 샀는지"를 말한다. 세 주체가 모두 순매도로 보이는데 기타법인을 빼면 틀린 인상을 준다.
 
 ### kr_program_trade_daily
 cols: stock_id | "date" | program_buy/sell/net_qty/value | program_net_qty/value_change | close | volume | price_change_pct

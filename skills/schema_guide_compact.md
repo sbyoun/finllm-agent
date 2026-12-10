@@ -14,7 +14,7 @@ daily_prices: stock_id|"date"|open|high|low|close|volume (NO per/pbr/market_cap 
 benchmark_daily_prices: symbol|"date"|close (KS11/SPY/QQQ)
 financial_statements: stock_id|account_id|year|quarter|value (long table, account_id는 목록에서만)
 financial_accounts: id|account_name|account_type
-kr_investor_trade_daily: stock_id|"date"|foreign/personal/institution_net_value|close (*_value=백만원)
+kr_investor_trade_daily: stock_id|"date"|foreign/personal/institution/etc_corp_net_value|close (*_value=백만원, etc_corp=기타법인: 개인·외국인·기관과 비슷하거나 크면 표·본문에 포함)
 kr_program_trade_daily: stock_id|"date"|program_net_value|close (*_value=원, 백만원 아님 — 억원은 /1e8)
 kr_market_investor_daily: market_code|"date"|foreign/personal/institution_net_value (*_value=백만원)
 kr_market_program_daily: market_code|"date"|whole/arbitrage/nonarbitrage_net_value (*_value=백만원)
