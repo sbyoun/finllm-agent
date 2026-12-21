@@ -20,6 +20,37 @@ class DummyAccountBlockedError(RuntimeError):
     pass
 
 
+class SQLErrorWithHint(RuntimeError):
+    pass
+
+
+# 모델이 같은 집계 실수를 고치지 못하고 반복하던 오류에 고치는 방법을 붙인다.
+# 2026-12-21 시나리오: "(SELECT name FROM cte) AS 종목명, COUNT(*) ..." 로 ORA-00937 을 3번 내고 답을 포기했다.
+_ORA_HINTS = {
+    "ORA-00937": (
+        "힌트: 집계 함수(COUNT·AVG·MIN·MAX·SUM)와 집계하지 않은 열이나 스칼라 서브쿼리"
+        "(예: (SELECT name FROM cte))를 같은 SELECT 에 섞었다. 그 열을 MAX(name) 처럼 집계로 감싸거나, "
+        "GROUP BY 에 넣거나, 집계는 인라인 뷰에서 하고 바깥에서 종목 정보와 조인한다."
+    ),
+    "ORA-00979": (
+        "힌트: SELECT·ORDER BY 에 있는 집계하지 않은 식이 GROUP BY 에 똑같이 들어 있어야 한다. "
+        "빠진 식을 GROUP BY 에 넣거나 MAX() 로 감싼다."
+    ),
+    "ORA-00934": (
+        "힌트: WHERE 에는 집계 함수를 쓸 수 없다. 집계 조건은 HAVING 으로 옮기거나, "
+        "집계를 인라인 뷰에서 한 뒤 바깥 WHERE 로 거른다."
+    ),
+}
+
+
+def _with_hint(exc: Exception) -> Exception:
+    msg = str(exc)
+    for code, hint in _ORA_HINTS.items():
+        if code in msg:
+            return SQLErrorWithHint(f"{msg}\n{hint}")
+    return exc
+
+
 class SQLRunner(Protocol):
     def __call__(self, sql: str) -> tuple[list[str], list[dict]]:
         ...
@@ -80,7 +111,13 @@ def make_run_sql_tool(runner: SQLRunner) -> RunSQLTool:
                 "실제 감가상각비가 필요하면 `EBITDA(6590) - 영업이익(6597)`로 역산하세요 "
                 "(동일 stock_id/year/quarter 기준). 역산 결과는 근사치임을 사용자에게 명시하세요."
             )
-        columns, rows = runner(action.sql)
+        try:
+            columns, rows = runner(action.sql)
+        except Exception as exc:  # noqa: BLE001
+            hinted = _with_hint(exc)
+            if hinted is exc:
+                raise
+            raise hinted from exc
         return RunSQLObservation(
             content=[],
             columns=columns,
