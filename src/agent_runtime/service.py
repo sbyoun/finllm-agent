@@ -22,6 +22,7 @@ from agent_runtime.event.condensation import CondensationEvent
 from agent_runtime.event.message import MessageEvent
 from agent_runtime.event.observation import AgentErrorEvent, ObservationEvent
 from agent_runtime.event.state_update import ConversationStateUpdateEvent
+from agent_runtime.answer_language import translate_leftover_korean
 from agent_runtime.llm import RuntimeLlmConfig, create_default_llm_client, create_llm_client, infer_provider
 from agent_runtime.llm.metering import MeteredLLMClient, build_usage_row, record_usage
 from agent_runtime.prompt import DEFAULT_SKILL_FILES, DEFAULT_SKILL_FILES_COMPACT, build_system_prompt
@@ -922,6 +923,15 @@ def _run_agent_loop(
         run_events=list(conversation.state.event_log)[run_start_index:],
     )
     result.runId = run_id
+    # 외국어 질문인데 답에 한글이 남은 경우에만 그 조각을 옮긴다(호출 1회 추가).
+    fixed_message, language_note = translate_leftover_korean(
+        agent.llm,
+        question=request.question,
+        answer=result.decision.assistantMessage,
+    )
+    if language_note:
+        result.executionLog.append(language_note)
+        result.decision.assistantMessage = fixed_message
     if isinstance(agent.llm, MeteredLLMClient):
         result.llmUsage = agent.llm.summary()
     result.tracePath = _write_trace(

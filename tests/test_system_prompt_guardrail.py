@@ -19,5 +19,11 @@ class AdviceGuardrailTest(unittest.TestCase):
             self.assertIn(phrase, self.prompt, phrase)
 
 
+    def test_price_levels_and_language_rules(self):
+        # 12/23 운영: 조회 없이 만든 돌파가·지지가, 외국어 답의 한글 섞임, 억 → billion 단위 100배 오류
+        for phrase in ["돌파 시", "조회 없이 만들지 않는다", "내일 오를 종목", "사용자가 쓴 언어로 답한다", "1억 원 = 100 million KRW"]:
+            self.assertIn(phrase, self.prompt, phrase)
+
+
 if __name__ == "__main__":
     unittest.main()
