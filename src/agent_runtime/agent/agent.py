@@ -162,6 +162,11 @@ class Agent(AgentBase):
                 summary["strategy_name"] = action.strategy_name
             if hasattr(action, "screening_sql"):
                 summary["screening_sql"] = action.screening_sql
+            for key in ("conditions", "rank_by", "top_n"):
+                if getattr(action, key, None):
+                    summary[key] = getattr(action, key)
+            if getattr(observation, "details", ""):
+                summary["details"] = observation.details
             if hasattr(action, "months") and action.months > 0:
                 summary["months"] = action.months
             elif hasattr(action, "years"):
@@ -244,6 +249,11 @@ class Agent(AgentBase):
                         f"CAGR={item.get('cagr_pct')}%, MDD={item.get('mdd_pct')}%, "
                         f"excess={item.get('excess_return_pct')}%p"
                     )
+                    picked = {k: item[k] for k in ("conditions", "rank_by", "top_n") if item.get(k)}
+                    if picked:
+                        lines.append(f"  rules: {self._safe_json(picked)}")
+                    if item.get("details"):
+                        lines.append("  " + str(item["details"])[:900].replace("\n", "\n  "))
                     if bt_sql:
                         lines.append(f"  screening_sql: {bt_sql}")
                 elif row_count != "":

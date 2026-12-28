@@ -201,9 +201,9 @@ reliability: trusted raw flow=6592,6597,6603,6594,6590 | trusted raw point=6580,
 
 ## 파생 지표
 
-**KR**: PBR = close / bps(6582) | PER = close / eps(6580) | OpMargin = bsop_prti(6597) / sale_account(6592) | Revenue_YoY = 6592 전년동기비 | OpIncome_YoY = 6597 전년동기비 | NetIncome_YoY = 6603 전년동기비 | 5Y_OpIncome_CAGR = (latest/5yr_ago)^(1/5)-1
+**KR**: PBR = close / bps(6582) | PER = close / TTM eps (EPS(6580)는 연초부터 누적이다. PER 은 최근 4개 분기 합(TTM)으로: 4분기면 eps, 그 밖에는 eps(이번 분기 누적) + eps(작년 4분기) − eps(작년 같은 분기). 누적 eps 로 바로 나누면 1–3분기에 PER 이 크게 부풀려진다. TTM 이 0 이하면 PER 없음) | OpMargin = bsop_prti(6597) / sale_account(6592) | Revenue_YoY = 6592 전년동기비 | OpIncome_YoY = 6597 전년동기비 | NetIncome_YoY = 6603 전년동기비 | 5Y_OpIncome_CAGR = (latest/5yr_ago)^(1/5)-1
 
-**US**: PBR = close / Book Value Per Share(209) | PER = close / EPS Basic(151) | 배당수익률 = DPS(156) / close × 100 | OpMargin = 159 직접 제공 | Revenue Growth = 132 직접 제공
+**US**: PBR = close / Book Value Per Share(209) | PER = close / TTM EPS (EPS(151)는 분기 값이다. PER 은 최근 4개 분기 합으로 나눈다) | 배당수익률 = DPS(156) / close × 100 | OpMargin = 159 직접 제공 | Revenue Growth = 132 직접 제공
 
 ## Canonical SQL 패턴
 

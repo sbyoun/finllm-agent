@@ -1,7 +1,7 @@
-"""run_backtest tool: backtest a factor-based strategy using historical data.
+"""run_backtest tool: 조건에 맞는 종목을 정기적으로 다시 골라 동일 비중으로 담았을 때의 성과.
 
-The agent writes a screening SQL with an {as_of_date} placeholder.
-The engine substitutes the rebalancing date for each period and calculates returns.
+재무 조건은 factors.py 가 발표일·최근 4개 분기 기준으로 SQL 을 만든다. 수급·가격·업종 조건만 모델이 SQL 로 쓴다.
+평가는 매 거래일 종가로 한다(2026-12-28 이전에는 분기 말 값만 봐서 최대 낙폭이 실제보다 훨씬 작게 나왔다).
 """
 
 from __future__ import annotations
@@ -10,11 +10,14 @@ import json
 import math
 import os
 import time
+from bisect import bisect_left
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any
+from datetime import date, timedelta
+from typing import Any, Callable
 from urllib.request import Request, urlopen
 
+from agent_runtime.tool.backtest.factors import METRICS, OPERATORS, Screen, ScreenError, build_screen, is_us
 from agent_runtime.tool.schema import Action, Observation
 from agent_runtime.tool.tool import ToolDefinition
 from agent_runtime.tool.sql.oracle import OracleSQLRunner
@@ -23,24 +26,16 @@ from agent_runtime.tool.sql.oracle import OracleSQLRunner
 SUPABASE_URL = os.getenv("NEXT_PUBLIC_SUPABASE_URL", "").strip()
 SUPABASE_SERVICE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 
-_KR_UNIVERSES = {"KOSPI", "KOSDAQ"}
-_US_UNIVERSES = {"SP500", "NASDAQ"}
+# 재무 발표가 끝나는 달의 첫 거래일에 다시 고른다
+_SCHEDULE = {
+    True: {"quarterly": (3, 6, 9, 12), "semiannual": (3, 9), "annual": (3,)},
+    False: {"quarterly": (4, 6, 9, 12), "semiannual": (4, 9), "annual": (4,)},
+}
+REBALANCE_COST = 0.003  # 다시 고를 때마다 0.3%
+MAX_YEARS = 10
+_WORKERS = 2  # DB 가 동시에 두 개쯤만 처리해 더 늘려도 빨라지지 않는다
 
-# ---------------------------------------------------------------------------
-# Look-ahead bias: rebalancing schedule per market
-# KR: Apr/Jun/Sep/Dec — based on kr_financial_timing.py publication lags
-# US: Mar/Jun/Sep/Dec — 2-month lag after quarter end (us_model_builder.py)
-# ---------------------------------------------------------------------------
-_KR_REBALANCE_SCHEDULE = [(4,), (6,), (9,), (12,)]
-_US_REBALANCE_SCHEDULE = [(3,), (6,), (9,), (12,)]
-
-
-def _rebalance_schedule(universe: str) -> list[tuple[int]]:
-    return _KR_REBALANCE_SCHEDULE if universe in _KR_UNIVERSES else _US_REBALANCE_SCHEDULE
-
-
-def _benchmark_symbol(universe: str) -> str:
-    return "KS11" if universe in _KR_UNIVERSES else "SPY"
+SqlRunner = Callable[[str], tuple[list[str], list[dict]]]
 
 
 def _supabase_post(table: str, body: dict) -> Any:
@@ -57,258 +52,211 @@ def _supabase_post(table: str, body: dict) -> Any:
         return json.loads(resp.read())
 
 
-def _get_benchmark_return(runner: OracleSQLRunner, symbol: str, start_date: str, end_date: str) -> float:
-    sql = f"""
-        select
-            (select close from (
-                select close, row_number() over (order by "date" desc) rn
-                from benchmark_daily_prices
-                where symbol = '{symbol}'
-                  and "date" <= TO_DATE('{end_date}','YYYY-MM-DD')
-            ) where rn = 1)
-            /
-            nullif((select close from (
-                select close, row_number() over (order by "date" asc) rn
-                from benchmark_daily_prices
-                where symbol = '{symbol}'
-                  and "date" >= TO_DATE('{start_date}','YYYY-MM-DD')
-            ) where rn = 1), 0)
-            - 1 as bench_return
-        from dual
-    """
-    try:
-        _, rows = runner(sql)
-        if rows and rows[0].get("bench_return") is not None:
-            return float(rows[0]["bench_return"])
-    except Exception:
-        pass
-    return 0.0
+def _day(value: Any) -> date:
+    return date.fromisoformat(str(value)[:10])
 
 
-def _get_period_return(runner: OracleSQLRunner, stock_ids: list[int], start_date: str, end_date: str) -> dict:
-    if not stock_ids:
-        return {"return": 0.0, "count": 0}
+def _months_before(d: date, months: int) -> date:
+    y, m = divmod(d.year * 12 + d.month - 1 - months, 12)
+    last = (date(y + (m == 11), (m + 1) % 12 + 1, 1) - timedelta(days=1)).day
+    return date(y, m + 1, min(d.day, last))
 
-    id_list = ",".join(str(sid) for sid in stock_ids)
-    sql = f"""
-        with entry_prices as (
-            select stock_id, close as price from (
-                select dp.stock_id, dp.close, row_number() over (
-                    partition by dp.stock_id order by dp."date" asc
-                ) rn from daily_prices dp
-                where dp.stock_id in ({id_list})
-                  and dp."date" >= TO_DATE('{start_date}','YYYY-MM-DD')
-            ) where rn = 1
-        ),
-        exit_prices as (
-            select stock_id, close as price from (
-                select dp.stock_id, dp.close, row_number() over (
-                    partition by dp.stock_id order by dp."date" desc
-                ) rn from daily_prices dp
-                where dp.stock_id in ({id_list})
-                  and dp."date" <= TO_DATE('{end_date}','YYYY-MM-DD')
-            ) where rn = 1
+
+def rebalance_days(days: list[date], start: date, *, us: bool, rebalance: str) -> list[date]:
+    """시작일과, 그 뒤 정해진 달의 첫 거래일들."""
+    first = days[bisect_left(days, start)]
+    out = [first]
+    months = range(1, 13) if rebalance == "monthly" else _SCHEDULE[us][rebalance]
+    for y in range(first.year, days[-1].year + 1):
+        for m in months:
+            i = bisect_left(days, date(y, m, 1))
+            # 마지막 거래일에 새로 사면 성과가 없으므로 넣지 않는다
+            if i < len(days) - 1 and (days[i].year, days[i].month) == (y, m) and days[i] > first:
+                out.append(days[i])
+    return out
+
+
+def _holding_prices(run: SqlRunner, ids: list[int], start: date, end: date) -> dict[int, dict[date, float]]:
+    prices: dict[int, dict[date, float]] = {}
+    for i in range(0, len(ids), 900):  # Oracle IN 목록 한도 1000
+        _, rows = run(
+            f"SELECT stock_id, \"date\" AS d, close FROM daily_prices WHERE stock_id IN ({','.join(map(str, ids[i:i + 900]))}) "
+            f"AND \"date\" BETWEEN DATE '{start}' AND DATE '{end}' AND close > 0"
         )
-        select
-            count(*) as cnt,
-            avg(case when ep.price > 0 then (xp.price - ep.price) / ep.price else 0 end) as avg_return
-        from entry_prices ep
-        join exit_prices xp on xp.stock_id = ep.stock_id
-        where ep.price > 0
+        for r in rows:
+            prices.setdefault(int(r["stock_id"]), {})[_day(r["d"])] = float(r["close"])
+    return prices
+
+
+def period_path(prices: dict[int, dict[date, float]], days: list[date]) -> tuple[int, list[float]]:
+    """첫날 종가에 동일 비중으로 사서 그대로 들고 간 가치(첫날 1.0). 첫날 거래가 없던 종목은 사지 못한다.
+
+    거래가 끊긴 날은 마지막 종가로 둔다(정지·상장폐지).
     """
-    try:
-        _, rows = runner(sql)
-        if rows:
-            return {
-                "return": float(rows[0].get("avg_return", 0) or 0),
-                "count": int(rows[0].get("cnt", 0) or 0),
-            }
-    except Exception:
-        pass
-    return {"return": 0.0, "count": 0}
+    held = {sid: p for sid, p in prices.items() if days[0] in p}
+    if not held:
+        return 0, [1.0] * len(days)
+    last = {sid: p[days[0]] for sid, p in held.items()}
+    path = []
+    for d in days:
+        for sid, p in held.items():
+            last[sid] = p.get(d, last[sid])
+        path.append(sum(last[sid] / held[sid][days[0]] for sid in held) / len(held))
+    return len(held), path
 
 
-def _build_rebal_dates(universe: str, years: int, rebalance: str, now: datetime, *, months: int = 0) -> list[tuple[str, str]]:
-    """Return list of (start_date, end_date) tuples for each rebalancing period."""
-    if months > 0:
-        # Calculate start from months instead of years
-        start_m = now.month - months
-        start_year = now.year + (start_m - 1) // 12  # handles negative months
-        start_month = ((start_m - 1) % 12) + 1
-    else:
-        start_year = now.year - years
-        start_month = 1
-    rebal_dates: list[tuple[str, str]] = []
-
-    if rebalance == "monthly":
-        y, m = start_year, start_month
-        while (y, m) <= (now.year, now.month):
-            nm = (m % 12) + 1
-            ny = y + (1 if m == 12 else 0)
-            rebal_dates.append((f"{y}-{m:02d}-01", f"{ny}-{nm:02d}-01"))
-            m, y = nm, ny
-
-    else:
-        schedule = _rebalance_schedule(universe)
-        months = [s[0] for s in schedule]
-
-        if rebalance == "semiannual":
-            months = [months[0], months[2]]
-        elif rebalance == "annual":
-            months = [months[0]]
-
-        points = [
-            f"{y}-{m:02d}-01"
-            for y in range(start_year, now.year + 1)
-            for m in months
-            if (y, m) >= (start_year, start_month) and (y, m) <= (now.year, now.month)
-        ]
-
-        for i in range(len(points) - 1):
-            rebal_dates.append((points[i], points[i + 1]))
-
-    return rebal_dates
+def max_drawdown(values: list[float], days: list[date]) -> tuple[float, date, date]:
+    peak, peak_day = values[0], days[0]
+    worst, a, b = 0.0, days[0], days[0]
+    for v, d in zip(values, days):
+        if v > peak:
+            peak, peak_day = v, d
+        if v / peak - 1 < worst:
+            worst, a, b = v / peak - 1, peak_day, d
+    return worst, a, b
 
 
-def _run_backtest_logic(
-    runner: OracleSQLRunner,
-    screening_sql: str,
-    universe: str,
-    years: int,
-    rebalance: str,
-    *,
-    months: int = 0,
+def _cagr(total: float, days: int) -> float | None:
+    # 1년이 안 되는 성과를 연율로 부풀리지 않는다
+    if days < 350 or total <= -1:
+        return None
+    return math.pow(1 + total, 365.25 / days) - 1
+
+
+def _pct(x: float | None) -> float | None:
+    return None if x is None else round(x * 100, 2)
+
+
+def run_backtest(
+    run: SqlRunner, screen: Screen, *, universe: str, years: int, months: int, rebalance: str,
+    runner_factory: Callable[[], SqlRunner] | None = None,
 ) -> dict:
-    now = datetime.now(timezone.utc)
-    rebal_dates = _build_rebal_dates(universe, years, rebalance, now, months=months)
+    us = is_us(universe)
+    symbol = "SPY" if us else "KS11"
+    _, rows = run(f"SELECT \"date\" AS d, close FROM benchmark_daily_prices WHERE symbol = '{symbol}' AND close > 0 ORDER BY \"date\"")
+    bench = {_day(r["d"]): float(r["close"]) for r in rows}
+    days = sorted(bench)
+    if not days:
+        return {"error": "벤치마크 가격이 없습니다."}
+    # 종목 종가가 지수보다 늦게 들어오는 날이 있다. 둘 다 있는 마지막 날까지만 쓴다
+    _, rows = run(
+        f"SELECT MAX(d.\"date\") AS d FROM daily_prices d JOIN stocks s ON s.id = d.stock_id WHERE s.country = '{'US' if us else 'KR'}' AND d.\"date\" > DATE '{days[-1]}' - 14"
+    )
+    if not rows or not rows[0].get("d"):
+        return {"error": "최근 종가가 없어 백테스트할 수 없습니다."}
+    days = [d for d in days if d <= _day(rows[0]["d"])]
+    requested = _months_before(days[-1], months or years * 12)
+    points = rebalance_days(days, max(requested, days[0]), us=us, rebalance=rebalance)
+    spans = list(zip(points, points[1:] + [days[-1]]))
 
-    if len(rebal_dates) < 2:
-        return {"error": "백테스트 기간이 너무 짧습니다."}
+    def one(worker: SqlRunner, span: tuple[date, date]) -> tuple[int, list[float], list[date]]:
+        a, b = span
+        # 고르는 데는 매수 전날까지의 정보만 쓴다
+        _, found = worker(screen.sql.replace("{as_of_date}", str(a - timedelta(days=1))))
+        ids = sorted({int(r["stock_id"]) for r in found if r.get("stock_id") is not None})
+        window = days[bisect_left(days, a):bisect_left(days, b) + 1]
+        count, path = period_path(_holding_prices(worker, ids, a, b), window) if ids else (0, [1.0] * len(window))
+        return count, path, window
 
-    equity_curve = []
-    period_returns = []
-    portfolio_value = 10000.0
-    benchmark_value = 10000.0
-    peak = portfolio_value
-    max_dd = 0.0
-    total_holdings = 0
-    period_count = 0
-
-    periods_per_year = {
-        "monthly": 12,
-        "quarterly": len(_rebalance_schedule(universe)),
-        "semiannual": 2,
-        "annual": 1,
-    }.get(rebalance, 4)
-
-    bench_symbol = _benchmark_symbol(universe)
-
-    for start_date, end_date in rebal_dates[:-1]:
-        period_label = start_date[:7]
-
-        # Substitute as_of_date into screening SQL
-        try:
-            sql = screening_sql.format(as_of_date=start_date)
-        except KeyError as e:
-            return {"error": f"screening_sql에 알 수 없는 플레이스홀더가 있습니다: {e}"}
-
-        try:
-            _, rows = runner(sql)
-            stock_ids = [int(r["stock_id"]) for r in rows if r.get("stock_id")]
-        except Exception as exc:
-            stock_ids = []
-
-        if not stock_ids:
-            period_returns.append({"period": period_label, "return_pct": 0.0, "benchmark_pct": 0.0, "holdings": 0})
-            equity_curve.append({"date": start_date, "portfolio": round(portfolio_value, 2), "benchmark": round(benchmark_value, 2)})
-            continue
-
-        result = _get_period_return(runner, stock_ids, start_date, end_date)
-        period_ret = result["return"] - 0.003  # 0.3% transaction cost
-
-        bench_ret = _get_benchmark_return(runner, bench_symbol, start_date, end_date)
-
-        portfolio_value *= (1 + period_ret)
-        benchmark_value *= (1 + bench_ret)
-
-        if portfolio_value > peak:
-            peak = portfolio_value
-        dd = (portfolio_value - peak) / peak
-        if dd < max_dd:
-            max_dd = dd
-
-        total_holdings += len(stock_ids)
-        period_count += 1
-
-        period_returns.append({
-            "period": period_label,
-            "return_pct": round(period_ret * 100, 2),
-            "benchmark_pct": round(bench_ret * 100, 2),
-            "holdings": len(stock_ids),
-        })
-        equity_curve.append({
-            "date": start_date,
-            "portfolio": round(portfolio_value, 2),
-            "benchmark": round(benchmark_value, 2),
-        })
-
-    # Trim leading empty periods (no holdings = no data for that range)
-    first_active = next((i for i, pr in enumerate(period_returns) if pr["holdings"] > 0), len(period_returns))
-    if first_active > 0:
-        period_returns = period_returns[first_active:]
-        equity_curve = equity_curve[first_active:]
-        # Recalculate from trimmed start
-        if period_returns:
-            portfolio_value = 10000.0
-            benchmark_value = 10000.0
-            peak = portfolio_value
-            max_dd = 0.0
-            for i, pr in enumerate(period_returns):
-                portfolio_value *= (1 + pr["return_pct"] / 100)
-                benchmark_value *= (1 + pr["benchmark_pct"] / 100)
-                if portfolio_value > peak:
-                    peak = portfolio_value
-                dd = (portfolio_value - peak) / peak
-                if dd < max_dd:
-                    max_dd = dd
-                if i < len(equity_curve):
-                    equity_curve[i]["portfolio"] = round(portfolio_value, 2)
-                    equity_curve[i]["benchmark"] = round(benchmark_value, 2)
-
-    total_return = (portfolio_value / 10000.0) - 1
-    bench_total = (benchmark_value / 10000.0) - 1
-    actual_years = max(len(period_returns), 1) / periods_per_year
-
-    cagr = (math.pow(1 + total_return, 1 / actual_years) - 1) * 100 if actual_years > 0 and total_return > -1 else 0
-    bench_cagr = (math.pow(1 + bench_total, 1 / actual_years) - 1) * 100 if actual_years > 0 and bench_total > -1 else 0
-
-    if period_returns:
-        rets = [p["return_pct"] / 100 for p in period_returns]
-        mean_ret = sum(rets) / len(rets)
-        var_ret = sum((r - mean_ret) ** 2 for r in rets) / max(len(rets) - 1, 1)
-        annual_vol = math.sqrt(var_ret * periods_per_year)
-        sharpe = (cagr / 100) / annual_vol if annual_vol > 0 else 0
+    if runner_factory:
+        def chunk(k: int) -> list:
+            worker = runner_factory()
+            try:
+                return [(i, one(worker, spans[i])) for i in range(k, len(spans), _WORKERS)]
+            finally:
+                getattr(worker, "_drop", lambda: None)()
+        with ThreadPoolExecutor(_WORKERS) as pool:
+            done = dict(x for part in pool.map(chunk, range(_WORKERS)) for x in part)
+        results = [done[i] for i in range(len(spans))]
     else:
-        sharpe = 0
+        results = [one(run, s) for s in spans]
 
+    # 데이터가 아직 없는 앞 구간은 뺀다(수급처럼 이력이 짧은 조건)
+    skipped = next((i for i, r in enumerate(results) if r[0]), len(results))
+    if skipped == len(results):
+        return {"error": "모든 구간에서 조건에 맞는 종목이 없었습니다. 조건을 완화하거나, 조건에 쓴 데이터의 시작일을 확인하세요."}
+    results = results[skipped:]
+
+    value, base = 1.0, bench[results[0][2][0]]
+    curve_days, curve, periods = [results[0][2][0]], [1.0], []
+    for count, path, window in results:
+        opened = value
+        if count:
+            value *= 1 - REBALANCE_COST
+        for d, v in zip(window[1:], path[1:]):
+            curve_days.append(d)
+            curve.append(value * v)
+        value = curve[-1]
+        r, br = value / opened - 1, bench[window[-1]] / bench[window[0]] - 1
+        periods.append({
+            "period": f"{window[0]}–{window[-1]}", "return_pct": _pct(r), "benchmark_pct": _pct(br), "excess_pct": _pct(r - br),
+            "holdings": count, "portfolio_value": round(value * 10000, 2), "benchmark_value": round(bench[window[-1]] / base * 10000, 2),
+        })
+    marks = [bench[d] / base for d in curve_days]
+    span_days = (curve_days[-1] - curve_days[0]).days
+    total, bench_total = curve[-1] - 1, marks[-1] - 1
+    cagr, bench_cagr = _cagr(total, span_days), _cagr(bench_total, span_days)
+    mdd, bench_mdd = max_drawdown(curve, curve_days), max_drawdown(marks, curve_days)
+    rets = [b / a - 1 for a, b in zip(curve, curve[1:])]
+    mean = sum(rets) / len(rets)
+    vol = math.sqrt(sum((x - mean) ** 2 for x in rets) / max(len(rets) - 1, 1) * 252)
+    active = [p["holdings"] for p in periods if p["holdings"]]
+    step = max(len(curve) // 250, 1)
+    keep = sorted(set(range(0, len(curve), step)) | {len(curve) - 1})
     return {
-        "cagr_pct": round(cagr, 2),
-        "mdd_pct": round(max_dd * 100, 2),
-        "sharpe_ratio": round(sharpe, 2),
-        "total_return_pct": round(total_return * 100, 2),
-        "benchmark_cagr_pct": round(bench_cagr, 2),
-        "excess_return_pct": round(cagr - bench_cagr, 2),
-        "avg_holding_count": round(
-            sum(pr["holdings"] for pr in period_returns) / max(len([pr for pr in period_returns if pr["holdings"] > 0]), 1), 1
-        ),
-        "equity_curve": equity_curve,
-        "period_returns": period_returns,
+        "start": str(curve_days[0]), "end": str(curve_days[-1]), "requested_start": str(requested),
+        "truncated": bool(skipped) or (curve_days[0] - requested).days > 14,
+        "total_return_pct": _pct(total), "benchmark_total_return_pct": _pct(bench_total), "excess_total_pct": _pct(total - bench_total),
+        "cagr_pct": _pct(cagr), "benchmark_cagr_pct": _pct(bench_cagr),
+        "excess_return_pct": _pct(cagr - bench_cagr if cagr is not None and bench_cagr is not None else total - bench_total),
+        "mdd_pct": _pct(mdd[0]), "mdd_from": str(mdd[1]), "mdd_to": str(mdd[2]), "benchmark_mdd_pct": _pct(bench_mdd[0]),
+        "sharpe_ratio": round(cagr / vol, 2) if cagr is not None and vol > 0 else None,
+        "avg_holding_count": round(sum(active) / len(active), 1), "empty_periods": len(periods) - len(active),
+        "equity_curve": [{"date": str(curve_days[i]), "portfolio": round(curve[i] * 10000, 2), "benchmark": round(marks[i] * 10000, 2)} for i in keep],
+        "period_returns": periods,
     }
+
+
+_REBALANCE_KO = {"monthly": "매월", "quarterly": "분기마다", "semiannual": "반기마다", "annual": "매년"}
+_UNIVERSE_KO = {
+    "KOSPI": "코스피 보통주", "KOSDAQ": "코스닥 보통주", "KR": "코스피·코스닥 보통주", "ALL": "코스피·코스닥 보통주",
+    "US": "미국 S&P 1500 종목", "SP500": "미국 S&P 1500 종목(S&P 500 만 따로 고를 수 없음)", "NASDAQ": "미국 S&P 1500 중 나스닥 상장 종목",
+}
+
+
+def describe(res: dict, *, universe: str, rebalance: str, labels: list[str], extra: bool) -> str:
+    """답변에 옮겨 쓸 숫자와 기준. 모델이 다시 계산하거나 추측할 여지를 남기지 않는다."""
+    us = is_us(universe)
+    bench = "SPY(배당 포함)" if us else "코스피 지수"
+    f = lambda v, unit="%": "1년 미만이라 계산하지 않음" if v is None else f"{v:+.2f}{unit}"  # noqa: E731
+    basis = "연평균 차이" if res["cagr_pct"] is not None else "누적 차이"
+    lines = [
+        f"기간: {res['start']}–{res['end']} (마지막 거래일까지)",
+        f"누적 수익률: 전략 {f(res['total_return_pct'])}, {bench} {f(res['benchmark_total_return_pct'])}, 차이 {f(res['excess_total_pct'], '%p')}",
+        f"연평균 수익률(CAGR): 전략 {f(res['cagr_pct'])}, {bench} {f(res['benchmark_cagr_pct'])}" + (f", 차이 {f(res['excess_return_pct'], '%p')}" if basis == "연평균 차이" else ""),
+        f"최대 낙폭(MDD, 매일 종가 기준): 전략 {res['mdd_pct']:.2f}% ({res['mdd_from']} 고점 → {res['mdd_to']} 저점), {bench} {res['benchmark_mdd_pct']:.2f}%",
+        f"평균 보유 종목 수: {res['avg_holding_count']}",
+        f"대상: {_UNIVERSE_KO[universe]}. 조건: {', '.join(labels) or '아래 SQL 조건'}" + (" + SQL 조건" if extra and labels else ""),
+        f"방식: {_REBALANCE_KO[rebalance]} 다시 골라 동일 비중, 교체 때마다 비용 0.3%, 배당 제외. "
+        + (f"재무 조건은 그날까지 발표됐을 실적만 사용({'결산 60일 뒤' if us else '사업보고서 90일·분기보고서 45일 뒤'}부터), 이익·매출은 최근 4개 분기 합" + ("" if us else ", 12월 결산 법인만") if labels else "매수 전날까지의 데이터만 사용"),
+    ]
+    if res["truncated"]:
+        lines.append(f"주의: 요청한 시작일은 {res['requested_start']} 이지만 데이터가 있는 {res['start']} 부터 계산했다. 이 사실을 답변에 밝힐 것.")
+    if res["empty_periods"]:
+        lines.append(f"주의: 조건에 맞는 종목이 없어 현금으로 둔 구간이 {res['empty_periods']}개 있다.")
+    if any(x.startswith("시가총액") for x in labels):
+        lines.append("한계: 과거 시가총액은 지금의 상장주식수로 어림한 값이다.")
+    if not us:
+        lines.append("한계: 상장폐지 종목 일부는 시장 구분이 없어 빠져 있으므로 실제보다 좋게 나올 수 있다.")
+    return "\n".join(lines)
 
 
 @dataclass(slots=True)
 class RunBacktestAction(Action):
     strategy_name: str = ""
+    conditions: list = field(default_factory=list)
+    rank_by: list = field(default_factory=list)
+    top_n: int | None = None
     screening_sql: str = ""
     universe: str = "KOSPI"
     years: int = 5
@@ -316,15 +264,10 @@ class RunBacktestAction(Action):
     months: int = 0
 
     def to_arguments_json(self) -> str:
-        d: dict[str, Any] = {
-            "strategy_name": self.strategy_name,
-            "screening_sql": self.screening_sql,
-            "universe": self.universe,
-            "years": self.years,
-            "rebalance": self.rebalance,
-        }
-        if self.months > 0:
-            d["months"] = self.months
+        d: dict[str, Any] = {"strategy_name": self.strategy_name, "universe": self.universe, "years": self.years, "rebalance": self.rebalance}
+        for key in ("conditions", "rank_by", "top_n", "screening_sql", "months"):
+            if getattr(self, key):
+                d[key] = getattr(self, key)
         return json.dumps(d, ensure_ascii=False)
 
 
@@ -332,166 +275,158 @@ class RunBacktestAction(Action):
 class RunBacktestObservation(Observation):
     success: bool = False
     summary: str = ""
-    cagr_pct: float = 0.0
+    details: str = ""
+    cagr_pct: float | None = None
     mdd_pct: float = 0.0
     total_return_pct: float = 0.0
-    excess_return_pct: float = 0.0
+    excess_return_pct: float | None = None
     period_count: int = 0
     columns: list = field(default_factory=list)
     rows: list = field(default_factory=list)
     row_count: int = 0
 
     def to_text(self) -> str:
-        if self.success:
-            text = (
-                f"Backtest completed. CAGR: {self.cagr_pct}%, MDD: {self.mdd_pct}%, "
-                f"Total return: {self.total_return_pct}%, Excess vs benchmark: {self.excess_return_pct}%p. "
-                f"{self.summary}"
-            )
-            if self.rows and all(r.get("return_pct", 0) == 0 and r.get("holdings", 0) == 0 for r in self.rows):
-                text += " WARNING: All periods returned 0 holdings — the screening SQL likely matched no stocks. Check the query."
-            return text
-        return f"Backtest failed: {self.summary}"
+        if not self.success:
+            return f"Backtest failed: {self.summary}"
+        return (
+            "백테스트 완료. 아래 숫자와 기준을 그대로 쓴다(직접 다시 계산하거나 반올림을 바꾸지 않는다).\n"
+            f"{self.details}\n"
+            "시작일·종료일은 표 위 문장에 쓴다. 표는 누적 수익률, 연평균, 최대 낙폭을 전략·지수·차이 열로 넣는 보통 마크다운 표로 쓴다(칸 합치기·LaTeX 금지). 차이를 쓸 때는 누적인지 연평균인지 적는다. "
+            "'안정적', '방어력이 좋다' 같은 위험 해석은 최대 낙폭이 지수보다 작을 때만, 두 숫자를 함께 적고 쓴다. "
+            "대상·조건·방식·한계를 한두 줄로 밝힌다. 과거 수익률이 미래 수익률을 보장하지 않습니다.\n"
+            "포워드 테스트로 이어 갈 때는 strategy_type='sql' 로 부르고 screening_sql 은 비운다(이 백테스트의 선정 규칙이 자동으로 쓰인다)."
+        )
 
 
 def _execute(action: RunBacktestAction, conversation: Any) -> RunBacktestObservation:
-    start_time = time.time()
+    started = time.time()
     state = conversation.state
-    user_id = state.get_agent_state("user_id")
-
-    if not action.screening_sql.strip():
-        return RunBacktestObservation(success=False, summary="screening_sql이 비어 있습니다.")
-
-    runner = OracleSQLRunner()
-
+    universe = (action.universe or "KOSPI").strip().upper()
+    rebalance = action.rebalance if action.rebalance in _REBALANCE_KO else "quarterly"
+    months = max(int(action.months or 0), 0)
+    years = min(max(int(action.years or 5), 1), MAX_YEARS)
+    months = min(months, MAX_YEARS * 12)
     try:
-        results = _run_backtest_logic(
-            runner=runner,
-            screening_sql=action.screening_sql,
-            universe=action.universe,
-            years=action.years,
-            rebalance=action.rebalance,
-            months=action.months,
-        )
-    except Exception as exc:
+        screen = build_screen(universe=universe, conditions=action.conditions, rank_by=action.rank_by, top_n=action.top_n, screening_sql=action.screening_sql or "")
+        runner = OracleSQLRunner()
+        res = run_backtest(runner, screen, universe=universe, years=years, months=months, rebalance=rebalance, runner_factory=OracleSQLRunner)
+    except ScreenError as exc:
         return RunBacktestObservation(success=False, summary=str(exc))
+    except Exception as exc:  # noqa: BLE001
+        # 예전에는 SQL 오류를 '종목 0개'로 삼켜 0% 수익률로 답했다. 오류로 돌려준다
+        return RunBacktestObservation(success=False, summary=f"SQL 오류: {str(exc)[:500]}")
+    if "error" in res:
+        return RunBacktestObservation(success=False, summary=res["error"])
 
-    if "error" in results:
-        return RunBacktestObservation(success=False, summary=results["error"])
-
-    elapsed_ms = int((time.time() - start_time) * 1000)
-
+    details = describe(res, universe=universe, rebalance=rebalance, labels=screen.labels, extra=bool((action.screening_sql or "").strip()))
+    # 포워드 테스트가 이 규칙을 그대로 잇는다. 긴 SQL 을 모델이 베껴 쓰게 하지 않는다
+    state.set_agent_state("last_backtest", {"strategy_name": action.strategy_name, "screening_sql": screen.sql, "universe": universe})
+    user_id = state.get_agent_state("user_id")
     if user_id and SUPABASE_URL and SUPABASE_SERVICE_KEY:
         try:
             _supabase_post("backtest_results", {
                 "user_id": user_id,
                 "session_id": state.get_agent_state("session_id"),
                 "strategy_name": action.strategy_name,
-                "strategy_description": action.screening_sql,
-                "conditions": [],
-                "universe": action.universe,
-                "rebalance_period": action.rebalance,
-                "backtest_years": action.months / 12 if action.months > 0 else action.years,
-                "cagr_pct": results["cagr_pct"],
-                "mdd_pct": results["mdd_pct"],
-                "sharpe_ratio": results["sharpe_ratio"],
-                "total_return_pct": results["total_return_pct"],
-                "benchmark_cagr_pct": results["benchmark_cagr_pct"],
-                "excess_return_pct": results["excess_return_pct"],
-                "avg_holding_count": results["avg_holding_count"],
-                "equity_curve": results["equity_curve"],
-                "period_returns": results["period_returns"],
-                "result_summary": f"CAGR {results['cagr_pct']}%, MDD {results['mdd_pct']}%",
+                "strategy_description": screen.sql,
+                "conditions": screen.conditions,
+                "universe": universe,
+                "rebalance_period": rebalance,
+                "backtest_years": max(round(months / 12), 1) if months else years,  # 정수 칸. 정확한 기간은 result_summary
+                **{key: res[key] for key in (
+                    "cagr_pct", "mdd_pct", "sharpe_ratio", "total_return_pct", "benchmark_cagr_pct",
+                    "excess_return_pct", "avg_holding_count", "equity_curve", "period_returns",
+                )},
+                "result_summary": details,
                 "status": "completed",
-                "elapsed_ms": elapsed_ms,
+                "elapsed_ms": int((time.time() - started) * 1000),
             })
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            print(f"[backtest] 결과 저장 실패: {exc}", flush=True)
 
-    period_label = f"{action.months}개월" if action.months > 0 else f"{action.years}년"
-    summary = (
-        f"{action.strategy_name}: {period_label}간 {action.universe} 대상, "
-        f"{action.rebalance} 리밸런싱. "
-        f"과거 수익률이 미래 수익률을 보장하지 않습니다."
-    )
-
-    period_rows = results.get("period_returns", [])
-    eq_curve = results.get("equity_curve", [])
-
-    display_rows = []
-    for i, pr in enumerate(period_rows):
-        row = {
-            "period": pr["period"],
-            "return_pct": pr["return_pct"],
-            "benchmark_pct": pr["benchmark_pct"],
-            "excess_pct": round(pr["return_pct"] - pr["benchmark_pct"], 2),
-            "holdings": pr["holdings"],
-        }
-        if i < len(eq_curve):
-            row["portfolio_value"] = eq_curve[i]["portfolio"]
-            row["benchmark_value"] = eq_curve[i]["benchmark"]
-        display_rows.append(row)
-
-    display_columns = ["period", "return_pct", "benchmark_pct", "excess_pct", "holdings", "portfolio_value", "benchmark_value"]
-
+    rows = res["period_returns"]
     return RunBacktestObservation(
         success=True,
-        summary=summary,
-        cagr_pct=results["cagr_pct"],
-        mdd_pct=results["mdd_pct"],
-        total_return_pct=results["total_return_pct"],
-        excess_return_pct=results["excess_return_pct"],
-        period_count=len(period_rows),
-        columns=display_columns,
-        rows=display_rows,
-        row_count=len(display_rows),
+        summary=f"{action.strategy_name}: {res['start']}–{res['end']}, {_UNIVERSE_KO[universe]}, {_REBALANCE_KO[rebalance]} 다시 고름. 과거 수익률이 미래 수익률을 보장하지 않습니다.",
+        details=details,
+        cagr_pct=res["cagr_pct"],
+        mdd_pct=res["mdd_pct"],
+        total_return_pct=res["total_return_pct"],
+        excess_return_pct=res["excess_return_pct"],
+        period_count=len(rows),
+        columns=list(rows[0]),
+        rows=rows,
+        row_count=len(rows),
     )
 
 
 @dataclass(slots=True)
 class RunBacktestTool(ToolDefinition):
     def schema(self) -> dict:
+        metric = {"type": "string", "enum": list(METRICS)}
         return {
             "type": "object",
             "properties": {
                 "strategy_name": {
                     "type": "string",
-                    "description": "Name for this strategy (e.g. '기관 순매수 상위 저PER 전략')",
+                    "description": "Name for this strategy (e.g. '저PER 고ROE 전략')",
                 },
+                "conditions": {
+                    "type": "array",
+                    "description": (
+                        "Financial/valuation filters, ANDed. The engine applies publication lag and trailing-4-quarter sums. "
+                        "Pass ONLY what the user stated, with the user's numbers; NEVER invent filters. "
+                        + "; ".join(f"{k}={name}: {desc}" for k, (name, desc) in METRICS.items())
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "metric": metric,
+                            "operator": {"type": "string", "enum": list(OPERATORS)},
+                            "value": {"type": "number", "description": "percent metrics use percent units (15 = 15%)"},
+                            "value2": {"type": "number", "description": "upper bound, only for between"},
+                        },
+                        "required": ["metric", "operator", "value"],
+                    },
+                },
+                "rank_by": {
+                    "type": "array",
+                    "description": "Use with top_n when the user asks for the top/bottom N by a metric. Several metrics = sum of ranks.",
+                    "items": {
+                        "type": "object",
+                        "properties": {"metric": metric, "direction": {"type": "string", "enum": ["asc", "desc"], "description": "asc = lowest first"}},
+                        "required": ["metric", "direction"],
+                    },
+                },
+                "top_n": {"type": "integer", "description": "Number of stocks to hold, with rank_by."},
                 "screening_sql": {
                     "type": "string",
                     "description": (
-                        "Oracle SQL returning 'stock_id' column. Uses {as_of_date} placeholder "
-                        "(engine substitutes YYYY-MM-DD per period). "
-                        "ONLY use criteria the user mentioned — NEVER invent conditions. "
-                        "Adapt from SQL already used in this session, replacing dates with TO_DATE('{as_of_date}','YYYY-MM-DD')."
+                        "ONLY for non-financial conditions (수급, 공매도, 가격·모멘텀, 업종). Oracle SQL returning 'stock_id', combined (AND) with conditions. "
+                        "Must bound every date with TO_DATE('{as_of_date}','YYYY-MM-DD') (the day before purchase). "
+                        "financial_statements is rejected; put financial filters in conditions."
                     ),
                 },
                 "universe": {
                     "type": "string",
-                    "enum": ["KOSPI", "KOSDAQ", "SP500", "NASDAQ", "ALL"],
-                    "description": "Stock universe for benchmark selection. KR→KS11, US→SPY.",
+                    "enum": ["KOSPI", "KOSDAQ", "KR", "US", "NASDAQ"],
+                    "description": "KOSPI when the user names no market. KR = KOSPI+KOSDAQ. US = S&P 1500 constituents. Benchmark: KR→KOSPI index, US→SPY.",
                 },
                 "years": {
                     "type": "integer",
-                    "description": "Backtest period in years (default: 5, max: 10). Ignored when months is set.",
+                    "description": "Years back from the last trading day (default: 5, max: 10). Ignored when months is set.",
                 },
                 "months": {
                     "type": "integer",
-                    "description": "Backtest period in months. Use this for sub-year periods (e.g. 3 for 3개월). When set, years is ignored. Use rebalance='monthly' with short periods.",
+                    "description": "Use for sub-year periods (e.g. 3 for 3개월), usually with rebalance='monthly'. When set, years is ignored.",
                 },
                 "rebalance": {
                     "type": "string",
                     "enum": ["monthly", "quarterly", "semiannual", "annual"],
-                    "description": (
-                        "Rebalancing frequency. "
-                        "monthly: for flow/sentiment conditions (수급, 공매도 등). "
-                        "quarterly: for financial statement conditions (PER, ROE 등). "
-                        "Mixed (flow + financial): use quarterly."
-                    ),
+                    "description": "monthly for flow/sentiment conditions. quarterly for financial conditions or mixed.",
                 },
             },
-            "required": ["strategy_name", "screening_sql"],
+            "required": ["strategy_name"],
         }
 
 
@@ -499,9 +434,9 @@ def make_run_backtest_tool() -> RunBacktestTool:
     return RunBacktestTool(
         name="run_backtest",
         description=(
-            "Run historical backtest with {as_of_date} placeholder in screening SQL. "
+            "Run a historical backtest. Put PER/PBR/ROE/margins/growth/debt/market-cap filters in conditions or rank_by, everything else in screening_sql. "
             "Only call when user explicitly requests a backtest — for condition/result questions, answer from session context. "
-            "If some conditions are excluded (e.g. insufficient data), state what was included/excluded and why. "
+            "If a condition cannot be backtested (unsupported metric or insufficient data), do not substitute it; say it was excluded and why. "
             "Always include: 과거 수익률이 미래 수익률을 보장하지 않습니다."
         ),
         action_type=RunBacktestAction,
