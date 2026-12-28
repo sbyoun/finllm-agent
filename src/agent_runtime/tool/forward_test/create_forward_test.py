@@ -295,11 +295,15 @@ def _execute(action: CreateForwardTestAction, conversation: Any) -> CreateForwar
             message="회원 전용 기능입니다. 가입 후 이용해 주세요.",
         )
 
+    # 직전 백테스트의 선정 규칙을 그대로 잇는다
+    if action.strategy_type == "sql" and not action.screening_sql:
+        action.screening_sql = (state.get_agent_state("last_backtest") or {}).get("screening_sql")
+
     # Validate strategy
     if action.strategy_type == "sql" and not action.screening_sql:
         return CreateForwardTestObservation(
             success=False,
-            message="SQL 기반 전략에는 screening_sql이 필요합니다.",
+            message="이어 쓸 백테스트가 없습니다. 먼저 백테스트를 실행하거나 screening_sql 을 넘기세요.",
         )
     if action.strategy_type == "llm" and not action.strategy_prompt:
         return CreateForwardTestObservation(
@@ -439,11 +443,11 @@ class CreateForwardTestTool(ToolDefinition):
                 "strategy_type": {
                     "type": "string",
                     "enum": ["sql", "llm"],
-                    "description": "sql: 백테스트의 screening_sql 재사용. llm: 자연어 전략을 에이전트가 해석.",
+                    "description": "sql: 직전 백테스트의 선정 규칙 재사용. llm: 자연어 전략을 에이전트가 해석.",
                 },
                 "screening_sql": {
                     "type": "string",
-                    "description": "strategy_type='sql'일 때 필수. {as_of_date} 플레이스홀더 포함 SQL.",
+                    "description": "보통 비운다. 비우면 이 대화의 직전 run_backtest 선정 규칙을 그대로 쓴다. 직접 쓸 때는 {as_of_date} 플레이스홀더 포함 SQL.",
                 },
                 "strategy_prompt": {
                     "type": "string",

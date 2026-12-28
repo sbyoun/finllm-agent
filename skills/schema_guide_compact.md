@@ -43,11 +43,12 @@ kr_consensus_kis_current: code|block|row_no|period('2025.12' 확정, '2026.12E'�
 131 Revenue | 132 Revenue Growth | 134 Gross Profit | 138 Operating Income | 145 Net Income | 147 Net Income Growth | 151 EPS Basic | 152 EPS Diluted | 153 EPS Growth | 154 FCF | 156 DPS | 157 Dividend Growth | 158 Gross Margin | 159 Operating Margin | 160 Profit Margin | 162 EBITDA | 178 Total Current Assets | 183 Total Assets | 192 Total Current Liabilities | 196 Total Liabilities | 200 Shareholders' Equity | 202 Total Debt | 209 Book Value Per Share | 223 Operating Cash Flow | 225 CapEx
 
 ## 파생 지표
-KR: PBR=close/bps(6582) | PER=close/eps(6580) | OpMargin=6597/6592
-US: PBR=close/bvps(209) | PER=close/eps(151) | 배당수익률=DPS(156)/close×100
+KR: PBR=close/bps(6582) | PER=close/TTM eps (EPS(6580)는 연초부터 누적이다. PER 은 최근 4개 분기 합(TTM)으로: 4분기면 eps, 그 밖에는 eps(이번 분기 누적) + eps(작년 4분기) − eps(작년 같은 분기). 누적 eps 로 바로 나누면 1–3분기에 PER 이 크게 부풀려진다. TTM 이 0 이하면 PER 없음) | OpMargin=6597/6592
+US: PBR=close/bvps(209) | PER=close/TTM eps (EPS(151)는 분기 값이다. PER 은 최근 4개 분기 합으로 나눈다) | 배당수익률=DPS(156)/close×100
 PER/PBR 계산: financial_statements(해당 account_id) JOIN daily_prices ON stock_id, latest quarter
 
 ## 데이터 커버리지 (백테스트 기간 설정 시 필수 확인)
+백테스트의 재무 조건(PER·PBR·ROE·이익률·증가율·부채비율·시가총액)은 SQL 로 쓰지 말고 run_backtest 의 conditions·rank_by 로 넘긴다.
 daily_prices: 2009-12-31~ | financial_statements: 2004-Q1~ | benchmark_daily_prices: 2009-12-31~
 kr_short_sale_daily: 2024-01-02~ | kr_loan_daily: 2024-01-02~
 kr_market_investor_daily: 2024-12-16~ | kr_program_trade_daily: 2025-07-03~

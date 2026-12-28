@@ -610,15 +610,15 @@ def _build_result(
     if last_backtest_obs:
         columns = [
             RuntimeDataColumn(key="period", label="기간"),
-            RuntimeDataColumn(key="return_pct", label="수익률(%)"),
-            RuntimeDataColumn(key="benchmark_pct", label="벤치마크(%)"),
-            RuntimeDataColumn(key="excess_pct", label="초과수익(%)"),
+            RuntimeDataColumn(key="return_pct", label="전략(%)"),
+            RuntimeDataColumn(key="benchmark_pct", label="지수(%)"),
+            RuntimeDataColumn(key="excess_pct", label="지수 대비(%p)"),
             RuntimeDataColumn(key="holdings", label="종목수"),
-            RuntimeDataColumn(key="portfolio_value", label="포트폴리오"),
-            RuntimeDataColumn(key="benchmark_value", label="벤치마크"),
+            RuntimeDataColumn(key="portfolio_value", label="전략 가치(10,000 시작)"),
+            RuntimeDataColumn(key="benchmark_value", label="지수 가치(10,000 시작)"),
         ]
         dataset = RuntimeAnalysisDataset(
-            title="백테스트 분기별 성과",
+            title="백테스트 구간별 성과",
             description=last_backtest_obs.summary,
             columns=columns,
             rows=last_backtest_obs.rows,
@@ -631,7 +631,7 @@ def _build_result(
             reason="Backtest completed",
             display=RuntimeDisplaySpec(
                 type="table",
-                title="백테스트 분기별 성과",
+                title="백테스트 구간별 성과",
                 preferredColumns=["period", "return_pct", "benchmark_pct", "excess_pct", "holdings"],
             ),
         )
