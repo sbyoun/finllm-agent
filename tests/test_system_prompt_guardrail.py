@@ -25,5 +25,11 @@ class AdviceGuardrailTest(unittest.TestCase):
             self.assertIn(phrase, self.prompt, phrase)
 
 
+    def test_tick_size_rule(self):
+        # 12/26 운영: 10만 원에서 호가 단위가 500원으로 바뀐다고 틀리게 썼다
+        for phrase in ["5만 원 이상 20만 원 미만 100원", "20만 원 이상 50만 원 미만 500원", "상한가 129,400원"]:
+            self.assertIn(phrase, self.prompt, phrase)
+
+
 if __name__ == "__main__":
     unittest.main()
