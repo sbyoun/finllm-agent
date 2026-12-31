@@ -37,8 +37,9 @@ DB 질문이면 이 문서를 기준으로 SQL을 작성한다.
 ## 테이블 스키마
 
 ### stocks
-cols: id | ticker | name | country | market | instrument_type
+cols: id | ticker | name | country | market | instrument_type | delisted_at
 용도: 종목 식별 앵커. 가격/재무 조인 전 반드시 stocks에서 대상 확인.
+`delisted_at`: 상장폐지·합병일. **스크리닝·추천·순위에는 `delisted_at IS NULL` 필수** (없으면 폐지된 종목이 마지막 시세로 섞인다).
 `instrument_type`: `stock`(주식) | `etf`(ETF). 한국 ETF 유니버스는 `country='KR' AND instrument_type='etf'` (1088종목). 주식만 원하면 `instrument_type='stock'` 필수. 미국은 현재 `instrument_type='stock'`만 싱크됨(sp1500 고정) — 미국 ETF는 `us_stock_snapshots` 참조.
 `market`(KR): KOSPI / KOSDAQ / KONEX / KRX / KOSDAQ GLOBAL. 한국 거래소 구분은 이 컬럼 사용.
 
@@ -54,7 +55,8 @@ symbols: KS11(KOSPI), SPY(S&P500), QQQ(NASDAQ100). stock_id 없이 symbol로 필
 
 ### financial_statements (long table)
 cols: stock_id | account_id | year | quarter | accounting_date | value
-규칙: wide table 아님. account_id는 아래 목록에서만 선택. fuzzy 검색 금지. latest period는 ROW_NUMBER로.
+규칙: wide table 아님. account_id는 아래 목록에서만 선택. fuzzy 검색 금지. latest period는 ROW_NUMBER로. **기간 조건 없이 MAX/SUM(value) 로 묶지 않는다** — 과거 전체의 최댓값이 나온다(실행 전에 막힌다).
+미국 값은 전부 **한 분기 값**이다(EPS·DPS·매출·이익). 연간·배당수익률·PER 은 최근 4개 분기 합으로 구한다.
 
 ### financial_accounts
 cols: id | account_name | account_type | created_at
@@ -135,7 +137,8 @@ GROUP BY s.name, k.period ORDER BY k.period
 - **오래된 추정.** 단일 증권사 추정의 est_date 가 오늘보다 90일 넘게 지났으면 표와 본문에 "작성 후 N개월 지난 추정" 이라고 밝히고, 그 사이 실적 발표·주가 변화가 반영되지 않았다고 한 줄로 알린다. 가능하면 같은 종목의 올해 컨센서스(최신)와 나란히 보여 준다.
 
 ### us_stock_snapshots
-cols: symbol | name | exchange | instrument_type | security_type | group_code | …
+cols: symbol | "date" | english_name | korean_name | exchange | instrument_type | security_type | group_code
+**미국 회사 이름은 여기에만 있다** (`stocks.name` 은 미국 종목이면 종목코드 그대로다). 날짜별로 행이 여러 개라 최신 날짜 하나만 조인한다: `(select symbol, max(english_name) keep (dense_rank last order by "date") as company_name from us_stock_snapshots group by symbol)`. 이름이 비어 있으면 종목코드만 쓰고, **기억으로 회사 이름이나 업종을 채우지 않는다.**
 `exchange`: **NAS**(나스닥) | **NYS**(뉴욕) | **AMS**(아멕스). 미국 거래소 구분은 이 컬럼이 유일한 소스 (stocks에는 없음).
 `instrument_type`: stock | etf. `group_code`: 001=ETF / 002=ETN / 003=ETC / 004=Others.
 **나스닥 주식 추출 패턴**: `SELECT symbol FROM us_stock_snapshots WHERE exchange='NAS' AND instrument_type='stock'` (~3,875종목). stocks 테이블과 조인할 때는 `stocks.ticker = us_stock_snapshots.symbol`.
@@ -184,7 +187,7 @@ IT서비스, 가구, 가스유틸리티, 가정용기기와용품, 가정용품,
 - "현금성자산" 직접 계정 없음 → kis_kr 한계. 유동자산(6604)으로 근사.
 - "배당수익률" / "DPS" / "주당배당금":
   - **한국(KR)**: kis_kr 미제공, 역산/조합으로도 구할 수 없음. 배당성향(6588)은 있으나 이를 순이익·시가총액과 조합해 배당수익률을 역산하는 것도 금지 (정확도 보장 불가). 요청 시 SQL 시도 없이 즉시 "한국 종목은 배당수익률/DPS 데이터 미제공" 고지.
-  - **미국(US)**: `Dividend Per Share`(account_id=156, 22K건), `Dividend Growth`(157), `Dividends Per Share`(11853) 제공. 배당수익률 = DPS / close × 100 으로 계산 가능.
+  - **미국(US)**: `Dividend Per Share`(account_id=156, 22K건), `Dividend Growth`(157), `Dividends Per Share`(11853) 제공. **DPS 는 한 분기 배당**이다. 배당수익률 = 최근 4개 분기 DPS 합 / close × 100. 답에는 연간 합계와 기준 분기를 밝힌다.
 - "ETF" (한국) → `stocks WHERE country='KR' AND instrument_type='etf'` (1088종목). daily_prices 조인 가능. 주식과 혼동 방지 위해 모든 한국 스크리닝에 `instrument_type` 필터 명시 권장.
 - "ETF" (미국) → `us_stock_snapshots WHERE instrument_type='etf'` (5505종목, 메타만). 가격은 stocks 싱크 전이라 SP1500 외는 daily_prices 미제공 → 종목 리스트/메타까지만 답변.
 - "나스닥" / "NASDAQ" / "거래소" → `us_stock_snapshots.exchange IN ('NAS','NYS','AMS')`가 유일한 US 거래소 소스. 나스닥 주식: `exchange='NAS' AND instrument_type='stock'` (~3,875). stocks와 조인: `stocks.ticker = us_stock_snapshots.symbol`. 한국은 `stocks.market`(KOSPI/KOSDAQ) 직접 사용.
@@ -203,7 +206,7 @@ reliability: trusted raw flow=6592,6597,6603,6594,6590 | trusted raw point=6580,
 
 **KR**: PBR = close / bps(6582) | PER = close / TTM eps (EPS(6580)는 연초부터 누적이다. PER 은 최근 4개 분기 합(TTM)으로: 4분기면 eps, 그 밖에는 eps(이번 분기 누적) + eps(작년 4분기) − eps(작년 같은 분기). 누적 eps 로 바로 나누면 1–3분기에 PER 이 크게 부풀려진다. TTM 이 0 이하면 PER 없음) | OpMargin = bsop_prti(6597) / sale_account(6592) | Revenue_YoY = 6592 전년동기비 | OpIncome_YoY = 6597 전년동기비 | NetIncome_YoY = 6603 전년동기비 | 5Y_OpIncome_CAGR = (latest/5yr_ago)^(1/5)-1
 
-**US**: PBR = close / Book Value Per Share(209) | PER = close / TTM EPS (EPS(151)는 분기 값이다. PER 은 최근 4개 분기 합으로 나눈다) | 배당수익률 = DPS(156) / close × 100 | OpMargin = 159 직접 제공 | Revenue Growth = 132 직접 제공
+**US**: PBR = close / Book Value Per Share(209) | PER = close / TTM EPS (EPS(151)는 분기 값이다. PER 은 최근 4개 분기 합으로 나눈다) | 배당수익률 = 최근 4개 분기 DPS(156) 합 / close × 100 | OpMargin = 159 직접 제공(최근 분기 rn=1) | Revenue Growth = 132 직접 제공
 
 ## Canonical SQL 패턴
 
@@ -224,6 +227,33 @@ select stock_id, close from (
   from daily_prices dp
 ) where rn = 1
 ```
+
+### 미국 재무·배당 스크리닝 (최근 4개 분기 합 + 상장폐지 제외)
+```sql
+with f as (
+  select fs.stock_id, fs.account_id, fs.value, fs.accounting_date,
+    row_number() over (partition by fs.stock_id, fs.account_id order by fs.year desc, fs.quarter desc) as rn
+  from financial_statements fs where fs.account_id in (151, 156, 159)
+), m as (
+  select stock_id,
+    sum(case when account_id = 156 and rn <= 4 then value end) as dps_ttm,
+    sum(case when account_id = 151 and rn <= 4 then value end) as eps_ttm,
+    max(case when account_id = 159 and rn = 1 then value end) as op_margin,
+    count(case when account_id = 151 and rn <= 4 then value end) as eps_quarters,
+    max(accounting_date) as latest_quarter
+  from f group by stock_id
+), p as (
+  select stock_id, max("date") as price_date, max(close) keep (dense_rank last order by "date") as close
+  from daily_prices where "date" >= (select max("date") from daily_prices) - 14 group by stock_id
+)
+select s.ticker, n.company_name, p.close, p.price_date, m.dps_ttm, round(m.dps_ttm / p.close * 100, 2) as div_yield_pct,
+  round(p.close / nullif(m.eps_ttm, 0), 1) as per, m.op_margin, m.latest_quarter
+from stocks s join m on m.stock_id = s.id join p on p.stock_id = s.id
+left join (select symbol, max(english_name) keep (dense_rank last order by "date") as company_name
+           from us_stock_snapshots group by symbol) n on n.symbol = s.ticker
+where s.country = 'US' and s.delisted_at is null and m.eps_quarters = 4 and m.eps_ttm > 0
+```
+배당이 줄고 있거나 최근 분기가 적자인 종목은 배당수익률이 높아 보여도 "안정적"이라고 쓰지 않는다. 분기별 DPS·EPS 를 함께 조회해 추이를 밝힌다.
 
 ### 등락률 (LAG 패턴)
 ```sql
