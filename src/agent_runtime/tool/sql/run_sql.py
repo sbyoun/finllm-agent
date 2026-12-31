@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from agent_runtime.tool.sql.period_guard import FinancialPeriodError, check_financial_period
 from agent_runtime.tool.schema import Action, Observation
 from agent_runtime.tool.tool import ToolDefinition
 
@@ -111,6 +112,11 @@ def make_run_sql_tool(runner: SQLRunner) -> RunSQLTool:
                 "실제 감가상각비가 필요하면 `EBITDA(6590) - 영업이익(6597)`로 역산하세요 "
                 "(동일 stock_id/year/quarter 기준). 역산 결과는 근사치임을 사용자에게 명시하세요."
             )
+        try:
+            check_financial_period(action.sql)
+        except FinancialPeriodError:
+            _SQL_LOGGER.warning("Blocked SQL aggregating financial_statements without a proper period: %s", (action.sql or "")[:500])
+            raise
         try:
             columns, rows = runner(action.sql)
         except Exception as exc:  # noqa: BLE001
